@@ -1,5 +1,15 @@
 menu "Cloudflare Tunnel (esp-cf-tunnel)"
 
+    config CF_TUNNEL_USE_PSRAM
+        bool "Allocate tunnel data in PSRAM"
+        depends on SPIRAM_USE_CAPS_ALLOC || SPIRAM_USE_MALLOC
+        default y
+        help
+            Allocate tunnel-owned data and nghttp2 session state from PSRAM,
+            falling back to internal RAM if PSRAM is unavailable or exhausted.
+            Task stacks and SDK-managed allocations (such as TLS buffers) are
+            unchanged.
+
     config CF_TUNNEL_TASK_STACK_SIZE
         int "Tunnel task stack size"
         default 8192
