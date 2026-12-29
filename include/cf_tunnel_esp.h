@@ -28,7 +28,8 @@ typedef struct cft_tunnel_esp *cft_tunnel_handle_t;
  * - arch NULL: CONFIG_IDF_TARGET.
  *
  * Task stack size and priority come from Kconfig (CONFIG_CF_TUNNEL_TASK_*).
- * Request handlers run in this task.
+ * Request handlers run in this task. Requires CONFIG_MBEDTLS_SSL_PROTO_TLS1_3=y
+ * because the Cloudflare edge rejects TLS 1.2.
  *
  * @param cfg  Configuration
  * @param[out] out  Handle of the running tunnel

@@ -51,7 +51,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        idf_ver: ["release-v5.4", "release-v5.5", "release-v6.0", "latest"]
+        idf_ver: ["v5.4", "v5.5", "v6.0", "latest"]
         app: ["examples/tunnel_ethernet", "test_apps/device"]
     steps:
       - name: Checkout repo
@@ -59,6 +59,6 @@ jobs:
       - name: Build ${{ matrix.app }}
         uses: espressif/esp-idf-ci-action@v1
         with:
-          esp_idf_version: ${{ matrix.idf_ver }}
+          esp_idf_version: ${{ startsWith(matrix.idf_ver, 'v') && format('release-{0}', matrix.idf_ver) || matrix.idf_ver }}
           target: esp32p4
           path: ${{ matrix.app }}

@@ -42,7 +42,13 @@ typedef struct {
     const char *service;         /*!< Ingress service the request matched (e.g. "http://localhost:80"), or NULL */
 } cft_request_t;
 
-/** @brief One request and its response */
+/**
+ * @brief One request and its response
+ *
+ * All stream functions must be called from the tunnel's thread (inside
+ * callbacks or via cft_tunnel_post()). A stream pointer remains valid until
+ * its on_close callback returns.
+ */
 typedef struct cft_stream cft_stream_t;
 
 /** @brief WebSocket message types */
@@ -144,7 +150,9 @@ int cft_stream_send_headers(cft_stream_t *s, int status, const cft_header_t *hea
 /**
  * @brief Queues response body data
  *
- * The data is copied. To limit memory usage, write chunks from on_writable.
+ * The data is copied into segments of at most 4 KiB. To limit memory usage,
+ * write chunks from on_writable. If allocation fails, the stream is reset with
+ * HTTP/2 RST_STREAM.
  *
  * @return 0 on success, -1 on error
  */
@@ -203,7 +211,10 @@ void cft_stream_pause_body(cft_stream_t *s, bool pause);
  * Each request opens a separate connection to the origin. The tunnel takes
  * ownership of the stream; do not set handlers on it. If the origin cannot be
  * reached, the visitor receives 502; above max_origin_connections, 503.
- * Resolving a hostname blocks the tunnel thread; IP addresses do not.
+ * When an origin reads slowly, the proxy pauses the incoming request body with
+ * cft_stream_pause_body(). If the origin accepts no data for 30 s, the proxy
+ * aborts the transfer. Resolving a hostname blocks the tunnel thread; IP
+ * addresses do not.
  *
  * @param s  Stream, from on_request
  * @param service  Service URL; copied
@@ -316,7 +327,7 @@ typedef struct {
     void *request_arg;               /*!< Passed to on_request */
     cft_event_fn on_event;           /*!< Optional */
     void *event_arg;                 /*!< Passed to on_event */
-    uint8_t num_connections;         /*!< 1..4; 0 means 1 */
+    uint8_t num_connections;         /*!< 1..4 connections distributed across both edge regions; 0 means 1 */
     const uint8_t *connector_id;     /*!< 16 bytes, or NULL for a random one. Keep it stable across restarts:
                                           the edge then immediately replaces connections from the previous boot. */
     const char *edge_hosts[2];       /*!< Edge addresses, one per region; NULL for Cloudflare's */
@@ -327,8 +338,12 @@ typedef struct {
     uint32_t max_concurrent_streams; /*!< Open streams per connection, WebSockets included; more get 503. 0 means 16 */
     bool use_ingress_rules;          /*!< Route requests by the public hostnames configured in the dashboard:
                                           localhost services are passed to on_request (if set), others to
-                                          cft_stream_proxy(). Without it, or until the edge sends the
-                                          rules, all requests go to on_request. */
+                                          cft_stream_proxy(). Supports hostname wildcards (*.example.com),
+                                          POSIX extended path regexes, and httpHostHeader overrides. A rule
+                                          whose hostname or path cannot be read (longer than 255 bytes, or
+                                          not a string) never matches; a rule whose service or
+                                          httpHostHeader cannot be read returns HTTP 502. Without it, or
+                                          until the edge sends the rules, all requests go to on_request. */
     uint8_t max_origin_connections;  /*!< Open connections to other hosts; more get 503. 0 means 4 */
     uint32_t stream_window;          /*!< HTTP/2 receive window per stream: maximum unacknowledged request body
                                           bytes from the edge. Bounds upload throughput (window / round-trip
@@ -351,6 +366,11 @@ cft_tunnel_t *cft_tunnel_new(const cft_tunnel_config_t *cfg, const cft_transport
 
 /**
  * @brief Runs the tunnel on the calling thread
+ *
+ * Maintains num_connections (1..4) connections across both edge regions. When
+ * the edge drains a connection, a replacement is opened before closing the
+ * draining connection. Disconnected slots reconnect with exponential backoff,
+ * and connections that stop answering HTTP/2 PING frames are closed after 25 s.
  *
  * Returns after cft_tunnel_request_stop(), once the connections have
  * unregistered or the stop timeout has passed, or if all connections are

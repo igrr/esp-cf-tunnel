@@ -1,6 +1,6 @@
 # Architecture and Testing
 
-This document covers the internal protocol mechanics, module layout, and testing tools for `esp-cf-tunnel`. For user-facing configuration and API usage, see [README.md](../README.md) and [API.md](../API.md).
+This document covers the internal protocol mechanics, module layout, and testing tools for `esp-cf-tunnel`. For basic usage, configuration and tuning, and the API reference, see [README.md](../README.md), [docs/configuration.md](configuration.md), and [API.md](../API.md).
 
 ## Protocol and Architecture
 
@@ -23,6 +23,7 @@ The `src/` directory contains the portable core:
 Repository directories:
 
 - `include/`, `src/`, `port/esp/`: the ESP-IDF component.
+- `CLOUDFLARED_VERSION`: upstream `cloudflared` release version the protocol implementation is synced against (displayed by the README badge).
 - `examples/tunnel_ethernet/`: Ethernet example serving a status page with live updates over a WebSocket (pin defaults match the ESP32-P4 Function EV Board).
 - `test_apps/common/`: request handlers shared by the host runner and the device test application.
 - `test_apps/host/`: Linux runner (OpenSSL), RPC test, mock server, fake edge, and host test suite.

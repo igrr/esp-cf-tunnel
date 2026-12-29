@@ -147,6 +147,7 @@ _One request and its response._
 typedef struct cft_stream cft_stream_t;
 ```
 
+All stream functions must be called from the tunnel's thread (inside callbacks or via [**cft\_tunnel\_post()**](#function-cft_tunnel_post)). A stream pointer remains valid until its on\_close callback returns.
 ### struct `cft_transport_ops_t`
 
 _TLS client over a non-blocking socket._
@@ -192,7 +193,7 @@ Variables:
 
 -  size\_t max_request_body  <br>Default limit of [**cft\_stream\_read\_body()**](#function-cft_stream_read_body)and of WebSocket messages; 0 means 16 KiB
 
--  uint8\_t num_connections  <br>1..4; 0 means 1
+-  uint8\_t num_connections  <br>1..4 connections distributed across both edge regions; 0 means 1
 
 -   on_event  <br>Optional
 
@@ -206,7 +207,7 @@ Variables:
 
 -  const char \* token  <br>Tunnel token; copied
 
--  bool use_ingress_rules  <br>Route requests by the public hostnames configured in the dashboard: localhost services are passed to on\_request (if set), others to [**cft\_stream\_proxy()**](#function-cft_stream_proxy). Without it, or until the edge sends the rules, all requests go to on\_request.
+-  bool use_ingress_rules  <br>Route requests by the public hostnames configured in the dashboard: localhost services are passed to on\_request (if set), others to [**cft\_stream\_proxy()**](#function-cft_stream_proxy). Supports hostname wildcards (\*.example.com), POSIX extended path regexes, and httpHostHeader overrides. A rule whose hostname or path cannot be read (longer than 255 bytes, or not a string) never matches; a rule whose service or httpHostHeader cannot be read returns HTTP 502. Without it, or until the edge sends the rules, all requests go to on\_request.
 
 -  const char \* version  <br>Reported to the edge; NULL for the component's
 
@@ -310,7 +311,7 @@ Services:
 
 Unsupported: [https://](https://)and wss:// origins, Unix sockets, and cloudflared's built-in services (hello\_world, bastion, socks5).
 
-Each request opens a separate connection to the origin. The tunnel takes ownership of the stream; do not set handlers on it. If the origin cannot be reached, the visitor receives 502; above max\_origin\_connections, 503. Resolving a hostname blocks the tunnel thread; IP addresses do not.
+Each request opens a separate connection to the origin. The tunnel takes ownership of the stream; do not set handlers on it. If the origin cannot be reached, the visitor receives 502; above max\_origin\_connections, 503. When an origin reads slowly, the proxy pauses the incoming request body with [**cft\_stream\_pause\_body()**](#function-cft_stream_pause_body). If the origin accepts no data for 30 s, the proxy aborts the transfer. Resolving a hostname blocks the tunnel thread; IP addresses do not.
 
 
 
@@ -454,7 +455,7 @@ int cft_stream_write (
 ) 
 ```
 
-The data is copied. To limit memory usage, write chunks from on\_writable.
+The data is copied into segments of at most 4 KiB. To limit memory usage, write chunks from on\_writable. If allocation fails, the stream is reset with HTTP/2 RST\_STREAM.
 
 
 
@@ -531,6 +532,8 @@ void cft_tunnel_run (
     cft_tunnel_t * tunnel
 ) 
 ```
+
+Maintains num\_connections (1..4) connections across both edge regions. When the edge drains a connection, a replacement is opened before closing the draining connection. Disconnected slots reconnect with exponential backoff, and connections that stop answering HTTP/2 PING frames are closed after 25 s.
 
 Returns after [**cft\_tunnel\_request\_stop()**](#function-cft_tunnel_request_stop), once the connections have unregistered or the stop timeout has passed, or if all connections are permanently rejected by the edge (RateLimitExceeded).
 ### function `cft_ws_accept`
@@ -666,7 +669,7 @@ Defaults that differ from [**cft\_tunnel\_new()**](#function-cft_tunnel_new):
 * connector\_id NULL: derived from the base MAC address and the tunnel ID, so the device keeps its connector ID across reboots;
 * arch NULL: CONFIG\_IDF\_TARGET.
 
-Task stack size and priority come from Kconfig (CONFIG\_CF\_TUNNEL\_TASK\_\*). Request handlers run in this task.
+Task stack size and priority come from Kconfig (CONFIG\_CF\_TUNNEL\_TASK\_\*). Request handlers run in this task. Requires CONFIG\_MBEDTLS\_SSL\_PROTO\_TLS1\_3=y because the Cloudflare edge rejects TLS 1.2.
 
 
 
