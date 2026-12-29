@@ -532,7 +532,7 @@ void cft_tunnel_run (
 ) 
 ```
 
-Returns after [**cft\_tunnel\_request\_stop()**](#function-cft_tunnel_request_stop), once the connections have unregistered or the stop timeout has passed.
+Returns after [**cft\_tunnel\_request\_stop()**](#function-cft_tunnel_request_stop), once the connections have unregistered or the stop timeout has passed, or if all connections are permanently rejected by the edge (RateLimitExceeded).
 ### function `cft_ws_accept`
 
 _Accepts a WebSocket request (req-&gt;is\_websocket)._

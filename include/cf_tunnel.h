@@ -353,7 +353,8 @@ cft_tunnel_t *cft_tunnel_new(const cft_tunnel_config_t *cfg, const cft_transport
  * @brief Runs the tunnel on the calling thread
  *
  * Returns after cft_tunnel_request_stop(), once the connections have
- * unregistered or the stop timeout has passed.
+ * unregistered or the stop timeout has passed, or if all connections are
+ * permanently rejected by the edge (RateLimitExceeded).
  */
 void cft_tunnel_run(cft_tunnel_t *tunnel);
 

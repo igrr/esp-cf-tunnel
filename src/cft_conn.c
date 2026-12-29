@@ -45,11 +45,6 @@ static const char *TAG = "cft_conn";
 /* Request header block limit; over it the request is answered with 431 */
 #define MAX_HEADER_BLOCK (16 * 1024)
 
-static const char *const default_features[] = {
-    "serialized_headers",
-    "allow_remote_config",
-};
-
 typedef struct {
     uint8_t *p;
     size_t len;
@@ -896,7 +891,7 @@ static void rpc_event(void *arg, const cft_rpc_event_t *rev)
         ev.type = CFT_EVENT_REGISTRATION_FAILED;
         ev.failed.cause = rev->error.cause;
         ev.failed.retry_after_ms = rev->error.retry_after_ns / 1000000;
-        ev.failed.should_retry = rev->error.should_retry;
+        ev.failed.should_retry = strcmp(rev->error.cause, CFT_ERR_RATE_LIMIT_EXCEEDED) != 0 && rev->error.should_retry;
         emit(c, &ev);
         conn_fail(c, "registration failed");
         break;
@@ -928,8 +923,6 @@ static void start_control_stream(cft_conn_t *c, cft_stream_t *s)
         .tunnel_id = t->tunnel_id,
         .conn_index = c->cfg.conn_index,
         .client_id = c->client_id,
-        .features = default_features,
-        .num_features = sizeof(default_features) / sizeof(default_features[0]),
         .version = c->cfg.version ? c->cfg.version : "unknown",
         .arch = c->cfg.arch ? c->cfg.arch : "unknown",
         .origin_local_ip = c->cfg.local_ip,

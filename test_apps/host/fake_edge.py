@@ -273,6 +273,14 @@ class _RegistrationServer(tunnelrpc.RegistrationServer.Server):
             account_tag=auth.accountTag, tunnel_id=bytes(tunnelId), conn_index=connIndex,
             client_id=bytes(c.clientId), features=list(c.features), version=c.version, arch=c.arch,
             num_previous_attempts=options.numPreviousAttempts)
+        err_info = self.conn.edge.register_error(self.conn, connIndex) if self.conn.edge.register_error else None
+        if err_info is not None:
+            cause, should_retry, retry_after_ns = err_info
+            err = _context.results.init("result").result.init("error")
+            err.cause = cause
+            err.shouldRetry = should_retry
+            err.retryAfter = retry_after_ns
+            return
         details = _context.results.init("result").result.init("connectionDetails")
         details.uuid = bytes(range(16))
         details.locationName = "fake01"
@@ -291,6 +299,7 @@ class _RegistrationServer(tunnelrpc.RegistrationServer.Server):
 class FakeEdge:
     def __init__(self):
         self.conns = []
+        self.register_error = None
         self._new_conn = None
         self.loop = None
         ready = threading.Event()

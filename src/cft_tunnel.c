@@ -54,6 +54,7 @@ typedef struct {
     int64_t retry_after_ms;
     bool registered;
     bool draining;
+    bool rate_limited;
     /* Bytes taken from the connection but not yet accepted by the transport */
     uint8_t *out;
     size_t out_len;
@@ -71,6 +72,7 @@ struct cft_tunnel {
     cft_transport_ops_t tr;
     cft_token_t token;
     uint8_t connector_id[16];
+    uint8_t target_connections;
     slot_t slots[MAX_SLOTS];
     uint8_t *rx;
     atomic_bool stop;
@@ -140,8 +142,13 @@ static void on_conn_event(void *arg, const cft_event_t *ev)
                  ev->registered.location);
         break;
     case CFT_EVENT_REGISTRATION_FAILED:
-        CFT_LOGW(TAG, "connection %u refused: %s", ev->conn_index, ev->failed.cause);
-        s->retry_after_ms = ev->failed.retry_after_ms;
+        if (strcmp(ev->failed.cause, CFT_ERR_RATE_LIMIT_EXCEEDED) == 0) {
+            CFT_LOGE(TAG, "connection %u refused: tunnel connection limit exceeded; stopping this slot", ev->conn_index);
+            s->rate_limited = true;
+        } else {
+            CFT_LOGW(TAG, "connection %u refused: %s", ev->conn_index, ev->failed.cause);
+            s->retry_after_ms = ev->failed.retry_after_ms;
+        }
         break;
     case CFT_EVENT_DRAINING:
         CFT_LOGI(TAG, "connection %u is being drained by the edge", ev->conn_index);
@@ -199,6 +206,7 @@ static void slot_start_connect(cft_tunnel_t *t, int i, int64_t now)
     s->deadline_ms = now + CONNECT_TIMEOUT_MS;
     s->registered = false;
     s->draining = false;
+    s->rate_limited = false;
     s->retry_after_ms = 0;
     s->out_len = 0;
 }
@@ -232,6 +240,15 @@ static void slot_close(cft_tunnel_t *t, int i, int64_t now)
         s->tr = NULL;
     }
     s->out_len = 0;
+    if (s->rate_limited) {
+        s->rate_limited = false;
+        if (!t->stopping && t->target_connections > 0) {
+            t->target_connections--;
+        }
+        s->state = SLOT_FREE;
+        s->draining = false;
+        return;
+    }
     if (t->stopping || s->draining) {
         /* A replacement was started when draining began */
         s->state = SLOT_FREE;
@@ -336,7 +353,7 @@ static bool slot_read(cft_tunnel_t *t, slot_t *s)
 /* Keeps num_connections non-draining slots in use. */
 static void maintain_slots(cft_tunnel_t *t, int64_t now)
 {
-    unsigned want = t->cfg.num_connections;
+    unsigned want = t->target_connections;
     while (!t->stopping && num_slots_in(t, false) < want) {
         int free_idx = -1;
         for (int i = 0; i < MAX_SLOTS; i++) {
@@ -378,6 +395,7 @@ cft_tunnel_t *cft_tunnel_new(const cft_tunnel_config_t *cfg, const cft_transport
     if (t->cfg.num_connections > MAX_SLOTS) {
         t->cfg.num_connections = MAX_SLOTS;
     }
+    t->target_connections = t->cfg.num_connections;
     t->tr = *transport;
     if (!cfg->edge_hosts[0]) {
         t->cfg.edge_hosts[0] = cfg->edge_hosts[1] ? cfg->edge_hosts[1] : CFT_EDGE_REGION1;
@@ -467,6 +485,10 @@ void cft_tunnel_run(cft_tunnel_t *t)
         if (t->stopping && (num_slots_in(t, true) == 0 || now > t->stop_deadline_ms)) {
             break;
         }
+        if (t->target_connections == 0 && num_slots_in(t, true) == 0) {
+            CFT_LOGE(TAG, "all connections rejected due to tunnel connection limit; stopping");
+            break;
+        }
         maintain_slots(t, now);
 
         /* Advance connects and timers; collect sockets to wait on */
@@ -525,6 +547,9 @@ void cft_tunnel_run(cft_tunnel_t *t)
             }
         }
 
+        if ((t->stopping || t->target_connections == 0) && num_slots_in(t, true) == 0) {
+            wake = now;
+        }
         cft_poller_prepare(t->poller, &rfds, &wfds, &maxfd, &wake);
 
         int64_t wait = wake - now;

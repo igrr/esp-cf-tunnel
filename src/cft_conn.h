@@ -16,6 +16,8 @@
 /* Targets of the _v2-origintunneld._tcp.argotunnel.com SRV record */
 #define CFT_EDGE_REGION1 "region1.v2.argotunnel.com"
 #define CFT_EDGE_REGION2 "region2.v2.argotunnel.com"
+/* ConnectionError.cause when the tunnel reached its connection limit (cloudflared connection/errors.go) */
+#define CFT_ERR_RATE_LIMIT_EXCEEDED "RateLimitExceeded"
 
 /* PEM of the CA that signs the edge certificate, NUL-terminated */
 extern const char *const cft_edge_ca_pem_str;

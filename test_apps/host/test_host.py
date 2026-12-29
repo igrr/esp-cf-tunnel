@@ -58,7 +58,7 @@ def test_register_and_request(edge, connector):
     assert reg.account_tag == ACCOUNT
     assert reg.tunnel_id.hex() == TUNNEL_ID.replace("-", "")
     assert reg.conn_index == 0
-    assert "serialized_headers" in reg.features
+    assert reg.features == []
     resp = edge.request(conn, "GET", "/hello?x=1", [("x-test", "abc")])
     assert resp.status == 200
     assert b"GET /hello?x=1" in resp.body and b"x-test: abc" in resp.body
@@ -123,6 +123,26 @@ def test_graceful_stop(edge, connector):
     assert p.wait(10) == 0
     for c in conns:
         assert c.unregistered.is_set()
+
+
+def test_rate_limit_exceeded_stops_tunnel(edge, connector):
+    """RateLimitExceeded stops retrying that slot and exits once no slots remain."""
+    edge.register_error = lambda conn, idx: ("RateLimitExceeded", False, 0)
+    p = connector()
+    assert p.wait(10) == 0
+    assert len(edge.conns) == 1
+
+
+def test_rate_limit_exceeded_keeps_other_connections(edge, connector):
+    """When one slot hits RateLimitExceeded, it is not retried and live slots keep serving."""
+    edge.register_error = lambda conn, idx: ("RateLimitExceeded", True, 0) if idx == 1 else None
+    connector("--connections", "2")
+    [conn] = edge.wait_registered(1)
+    assert conn.registration.conn_index == 0
+    time.sleep(2.5)
+    # Slot 1 was rejected once and not retried
+    assert len(edge.conns) == 2
+    assert edge.request(conn, "GET", "/hello").status == 200
 
 
 def test_read_body(edge, connector):
