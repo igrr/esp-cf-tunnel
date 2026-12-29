@@ -24,6 +24,8 @@
 #include "test_handlers.h"
 #include "transports.h"
 
+void cft_fault_arm(void);
+
 int cft_host_log_level = 2;
 
 static cft_tunnel_t *s_tunnel;
@@ -166,6 +168,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "cannot start threads\n");
         return 1;
     }
+    cft_fault_arm();
     cft_tunnel_run(s_tunnel);
     th_stop();
     cft_tunnel_free(s_tunnel);

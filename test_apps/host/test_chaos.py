@@ -81,10 +81,12 @@ class Chaos:
         """Waits for nbytes of response, then resets the stream simulating a client disconnect"""
         s = conn.streams[sid]
         got = 0
-        while got < nbytes and not s.done.is_set():
-            got += len(await asyncio.wait_for(s.chunks.get(), timeout))
-        conn.reset(sid)
-        conn.streams.pop(sid, None)
+        try:
+            while got < nbytes and not s.done.is_set():
+                got += len(await asyncio.wait_for(s.chunks.get(), timeout))
+        finally:
+            conn.reset(sid)
+            conn.streams.pop(sid, None)
 
     # --- operations; each asserts on what it gets back ---
 
@@ -110,19 +112,24 @@ class Chaos:
 
     async def op_echo(self, conn):
         sid = conn.open_stream("POST", "/echo", end_stream=False)
-        sent = b""
-        for _ in range(self.rng.randint(0, 5)):
-            chunk = os.urandom(self.rng.randint(1, 30000))
-            conn.send_body(sid, chunk)
-            sent += chunk
-            await asyncio.sleep(self.rng.random() * 0.05)
-        if self.rng.random() < 0.2:
-            conn.reset(sid)
-            conn.streams.pop(sid, None)
-            return
-        conn.send_body(sid, b"", end_stream=True)
-        r = await self.done(conn, sid)
-        assert r.status == 200 and r.body == sent, (r.status, len(r.body), len(sent))
+        ended = False
+        try:
+            sent = b""
+            for _ in range(self.rng.randint(0, 5)):
+                chunk = os.urandom(self.rng.randint(1, 30000))
+                conn.send_body(sid, chunk)
+                sent += chunk
+                await asyncio.sleep(self.rng.random() * 0.05)
+            if self.rng.random() < 0.2:
+                return
+            conn.send_body(sid, b"", end_stream=True)
+            ended = True
+            r = await self.done(conn, sid)
+            assert r.status == 200 and r.body == sent, (r.status, len(r.body), len(sent))
+        finally:
+            if not ended:
+                conn.reset(sid)
+                conn.streams.pop(sid, None)
 
     async def op_sink(self, conn):
         body = os.urandom(self.rng.randint(0, 400000))
@@ -165,35 +172,37 @@ class Chaos:
 
     async def op_ws(self, conn):
         sid, _ = ws_open(conn)
-        await self.headers(conn, sid)
-        rd = WsReader(conn.streams[sid])
-        for _ in range(self.rng.randint(0, 8)):
-            msg = os.urandom(self.rng.randint(0, 15000))
-            conn.send_body(sid, ws_frame(2, msg))
-            op, got = await rd.frame()
-            assert (op, got) == (2, msg), (op, len(got), len(msg))
-        end = self.rng.choice(["close-msg", "close-frame", "reset"])
-        if end == "reset":
-            conn.reset(sid)
+        try:
+            await self.headers(conn, sid)
+            rd = WsReader(conn.streams[sid])
+            for _ in range(self.rng.randint(0, 8)):
+                msg = os.urandom(self.rng.randint(0, 15000))
+                conn.send_body(sid, ws_frame(2, msg))
+                op, got = await rd.frame()
+                assert (op, got) == (2, msg), (op, len(got), len(msg))
+            end = self.rng.choice(["close-msg", "close-frame", "reset"])
+            if end == "reset":
+                return
+            conn.send_body(sid, ws_frame(1, b"close") if end == "close-msg" else ws_frame(8, (1000).to_bytes(2, "big")))
+            op, _ = await rd.frame()
+            assert op == 8
+        finally:
+            conn.reset(sid)  # the edge drops the stream after the close handshake or error
             conn.streams.pop(sid, None)
-            return
-        conn.send_body(sid, ws_frame(1, b"close") if end == "close-msg" else ws_frame(8, (1000).to_bytes(2, "big")))
-        op, _ = await rd.frame()
-        assert op == 8
-        conn.reset(sid)  # the edge drops the stream after the close handshake
-        conn.streams.pop(sid, None)
 
     async def op_ws_push(self, conn):
         sid, _ = ws_open(conn, f"/ws/push?n={self.rng.randint(0, 10)}&ms=20")
-        await self.headers(conn, sid)
-        rd = WsReader(conn.streams[sid])
-        while True:
-            op, payload = await rd.frame()
-            if op == 8:
-                break
-            assert op == 1 and payload.startswith(b"push "), payload
-        conn.reset(sid)
-        conn.streams.pop(sid, None)
+        try:
+            await self.headers(conn, sid)
+            rd = WsReader(conn.streams[sid])
+            while True:
+                op, payload = await rd.frame()
+                if op == 8:
+                    break
+                assert op == 1 and payload.startswith(b"push "), payload
+        finally:
+            conn.reset(sid)
+            conn.streams.pop(sid, None)
 
     async def op_lan(self, conn):
         kind = self.rng.choice(["big", "post", "drop", "cancel", "dead"])
@@ -217,24 +226,24 @@ class Chaos:
 
     async def op_tcp(self, conn):
         sid, _ = ws_open(conn, "/tcp")
-        r = await self.headers(conn, sid)
-        assert r.status == 200, r
-        rd = WsReader(conn.streams[sid])
-        sent = os.urandom(self.rng.randint(1, 100000))
-        conn.send_body(sid, ws_frame(2, sent))
-        if self.rng.random() < 0.3:
-            await asyncio.sleep(self.rng.random() * 0.1)
+        try:
+            r = await self.headers(conn, sid)
+            assert r.status == 200, r
+            rd = WsReader(conn.streams[sid])
+            sent = os.urandom(self.rng.randint(1, 100000))
+            conn.send_body(sid, ws_frame(2, sent))
+            if self.rng.random() < 0.3:
+                await asyncio.sleep(self.rng.random() * 0.1)
+                return
+            got = b""
+            while len(got) < len(sent):
+                op, payload = await rd.frame()
+                assert op == 2, op
+                got += payload
+            assert got == sent
+        finally:
             conn.reset(sid)
             conn.streams.pop(sid, None)
-            return
-        got = b""
-        while len(got) < len(sent):
-            op, payload = await rd.frame()
-            assert op == 2, op
-            got += payload
-        assert got == sent
-        conn.reset(sid)
-        conn.streams.pop(sid, None)
 
     # --- connection-level chaos ---
 
@@ -322,6 +331,17 @@ def test_chaos_out_of_memory(edge, connector, origins):  # noqa: F811
     run_chaos(edge, connector, origins, 35, {"CFT_FAIL_RATE": "0.005", "CFT_FAIL_SECONDS": "20"})
 
 
+def wait_live(chaos, timeout=15):
+    deadline = time.monotonic() + timeout
+    while True:
+        live = chaos.live()
+        if live:
+            return live[0]
+        if time.monotonic() >= deadline:
+            raise TimeoutError("no live connection")
+        time.sleep(0.1)
+
+
 def run_chaos(edge, connector, origins, duration, env):  # noqa: F811
     o = origins
     proc = connector(env=env, *["--ingress", "--connections", "2", "--max-streams", "64", "--max-origins", "8",
@@ -341,8 +361,7 @@ def run_chaos(edge, connector, origins, duration, env):  # noqa: F811
         # Failures are expected while allocations fail; now everything must work.
         # Connections that failed repeatedly may be in their (up to 60 s) backoff.
         time.sleep(3)
-        edge.wait_registered(1, timeout=75)
-        conn = chaos.live()[0]
+        conn = wait_live(chaos, timeout=75)
         assert edge.request(conn, "GET", "/hello").status == 200
         body = os.urandom(300000)
         r = edge.request(conn, "POST", "/sink", body=body)
@@ -352,8 +371,7 @@ def run_chaos(edge, connector, origins, duration, env):  # noqa: F811
 
     # After traffic stops, all streams must be closed
     time.sleep(5)  # silent and draining connections close
-    edge.wait_registered(1)
-    conn = chaos.live()[0]
+    conn = wait_live(chaos, timeout=15)
     stats = json.loads(edge.request(conn, "GET", "/stats").body)
     print(stats)
     assert stats["streams_open"] == 1, stats  # this request

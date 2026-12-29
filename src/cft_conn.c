@@ -282,11 +282,20 @@ static nghttp2_ssize read_out(nghttp2_session *session, int32_t stream_id, uint8
     return (nghttp2_ssize)n;
 }
 
+static void stream_abort(cft_stream_t *s, uint32_t error_code);
+
 static void resume(cft_stream_t *s)
 {
     if (s->deferred) {
         s->deferred = false;
-        nghttp2_session_resume_data(s->conn->h2, s->id);
+        int rv = nghttp2_session_resume_data(s->conn->h2, s->id);
+        if (rv == NGHTTP2_ERR_NOMEM) {
+            if (s == s->conn->control) {
+                conn_fail(s->conn, "out of memory");
+            } else {
+                stream_abort(s, NGHTTP2_INTERNAL_ERROR);
+            }
+        }
     }
 }
 
@@ -385,7 +394,7 @@ static void stream_abort(cft_stream_t *s, uint32_t error_code)
 static int submit_headers(cft_stream_t *s, int status, const cft_header_t *headers, size_t num_headers,
                           const char *meta)
 {
-    if (s->resp_started) {
+    if (s->resp_started || s->write_failed) {
         return -1;
     }
     char status_str[8];
@@ -546,7 +555,10 @@ void cft_stream_pause_body(cft_stream_t *s, bool pause)
 {
     s->paused = pause;
     if (!pause && s->held) {
-        nghttp2_session_consume_stream(s->conn->h2, s->id, s->held);
+        if (nghttp2_session_consume_stream(s->conn->h2, s->id, s->held) == NGHTTP2_ERR_NOMEM) {
+            stream_abort(s, NGHTTP2_INTERNAL_ERROR);
+            return;
+        }
         CFT_DEBUG_ADD(held, -s->held);
         s->held = 0;
     }
@@ -911,7 +923,7 @@ static void start_control_stream(cft_conn_t *c, cft_stream_t *s)
 {
     if (c->control) {
         CFT_LOGW(TAG, "second control stream %d refused", (int)s->id);
-        nghttp2_submit_rst_stream(c->h2, NGHTTP2_FLAG_NONE, s->id, NGHTTP2_REFUSED_STREAM);
+        stream_abort(s, NGHTTP2_REFUSED_STREAM);
         return;
     }
     c->control = s;
@@ -979,7 +991,9 @@ static void handle_config(cft_conn_t *c, cft_stream_t *s)
     s->resp_end = true;
     s->resp_started = true;
     nghttp2_data_provider2 prd = {.source.ptr = s, .read_callback = read_out};
-    nghttp2_submit_response2(c->h2, s->id, nva, 2, &prd);
+    if (nghttp2_submit_response2(c->h2, s->id, nva, 2, &prd) != 0) {
+        stream_abort(s, NGHTTP2_INTERNAL_ERROR);
+    }
 }
 
 enum { HDR_REGULAR, HDR_METHOD, HDR_PATH, HDR_AUTHORITY, HDR_SCHEME };
@@ -1151,11 +1165,17 @@ static int on_begin_headers(nghttp2_session *session, const nghttp2_frame *frame
     if (frame->hd.type != NGHTTP2_HEADERS || frame->headers.cat != NGHTTP2_HCAT_REQUEST) {
         return 0;
     }
+    cft_conn_t *c = user_data;
     cft_stream_t *s = cft_data_calloc(1, sizeof(*s));
     if (!s) {
+        if (!c->control && !c->registered) {
+            /* Without the control stream this connection can never register; fail it now
+             * instead of waiting REGISTER_TIMEOUT_MS. */
+            conn_fail(c, "out of memory");
+            return NGHTTP2_ERR_CALLBACK_FAILURE;
+        }
         return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE; /* resets this stream, not the connection */
     }
-    cft_conn_t *c = user_data;
     CFT_DEBUG_ADD(streams, 1);
     s->conn = c;
     s->id = frame->hd.stream_id;
@@ -1174,6 +1194,7 @@ static bool eq(const uint8_t *a, size_t alen, const char *b)
 static int on_header(nghttp2_session *session, const nghttp2_frame *frame, const uint8_t *name, size_t namelen,
                      const uint8_t *value, size_t valuelen, uint8_t flags, void *user_data)
 {
+    cft_conn_t *c = user_data;
     cft_stream_t *s = nghttp2_session_get_stream_user_data(session, frame->hd.stream_id);
     if (!s || frame->hd.type != NGHTTP2_HEADERS || frame->headers.cat != NGHTTP2_HCAT_REQUEST) {
         return 0;
@@ -1189,7 +1210,14 @@ static int on_header(nghttp2_session *session, const nghttp2_frame *frame, const
         kind = HDR_SCHEME;
     }
     if (kind != HDR_REGULAR) {
-        return hdr_store(s, kind, NULL, 0, value, valuelen) < 0 ? NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE : 0;
+        if (hdr_store(s, kind, NULL, 0, value, valuelen) < 0) {
+            if (!c->control && !c->registered) {
+                conn_fail(c, "out of memory");
+                return NGHTTP2_ERR_CALLBACK_FAILURE;
+            }
+            return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+        }
+        return 0;
     }
     if (eq(name, namelen, HDR_UPGRADE)) {
         if (eq(value, valuelen, UPGRADE_CONTROL)) {
@@ -1208,6 +1236,10 @@ static int on_header(nghttp2_session *session, const nghttp2_frame *frame, const
         return 0;
     }
     if (hdr_store(s, HDR_REGULAR, name, namelen, value, valuelen) < 0) {
+        if (!c->control && !c->registered) {
+            conn_fail(c, "out of memory");
+            return NGHTTP2_ERR_CALLBACK_FAILURE;
+        }
         return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
     }
     return 0;
@@ -1265,7 +1297,10 @@ static int on_data_chunk(nghttp2_session *session, uint8_t flags, int32_t stream
     cft_conn_t *c = user_data;
     cft_stream_t *s = nghttp2_session_get_stream_user_data(session, stream_id);
     if (!s) {
-        nghttp2_session_consume(session, stream_id, len);
+        if (nghttp2_session_consume(session, stream_id, len) == NGHTTP2_ERR_NOMEM) {
+            conn_fail(c, "out of memory");
+            return NGHTTP2_ERR_CALLBACK_FAILURE;
+        }
         return 0;
     }
     stream_deliver(c, s, data, len);
@@ -1275,11 +1310,15 @@ static int on_data_chunk(nghttp2_session *session, uint8_t flags, int32_t stream
         /* Withhold stream window updates while paused so the edge stops after
          * exhausting the current window. Return bytes to the connection window
          * immediately so other streams are not blocked. */
-        nghttp2_session_consume_connection(session, len);
+        if (nghttp2_session_consume_connection(session, len) == NGHTTP2_ERR_NOMEM) {
+            conn_fail(c, "out of memory");
+            return NGHTTP2_ERR_CALLBACK_FAILURE;
+        }
         s->held += len;
         CFT_DEBUG_ADD(held, len);
-    } else {
-        nghttp2_session_consume(session, stream_id, len);
+    } else if (nghttp2_session_consume(session, stream_id, len) == NGHTTP2_ERR_NOMEM) {
+        conn_fail(c, "out of memory");
+        return NGHTTP2_ERR_CALLBACK_FAILURE;
     }
     return 0;
 }
@@ -1494,7 +1533,11 @@ cft_conn_t *cft_conn_new(const cft_conn_config_t *cfg)
             NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, window
         };
     }
-    nghttp2_submit_settings(c->h2, NGHTTP2_FLAG_NONE, iv, niv);
+    if (nghttp2_submit_settings(c->h2, NGHTTP2_FLAG_NONE, iv, niv) != 0) {
+        nghttp2_session_del(c->h2);
+        free(c);
+        return NULL;
+    }
     /* Set the connection window larger than a single stream window so one
      * active stream cannot exhaust the connection window before on_data_chunk
      * returns the consumed bytes. */
@@ -1502,7 +1545,11 @@ cft_conn_t *cft_conn_new(const cft_conn_config_t *cfg)
     if (conn_window > (uint32_t)NGHTTP2_MAX_WINDOW_SIZE) {
         conn_window = NGHTTP2_MAX_WINDOW_SIZE;
     }
-    nghttp2_session_set_local_window_size(c->h2, NGHTTP2_FLAG_NONE, 0, (int32_t)conn_window);
+    if (nghttp2_session_set_local_window_size(c->h2, NGHTTP2_FLAG_NONE, 0, (int32_t)conn_window) != 0) {
+        nghttp2_session_del(c->h2);
+        free(c);
+        return NULL;
+    }
     return c;
 }
 
